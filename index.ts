@@ -9,6 +9,7 @@ import services from './services';
 import routes from './routes';
 import middleware from './middleware';
 import { KB_MACROS, KB_TOOLS, KnowledgeBasePersona } from './ai';
+import env from './env';
 
 const ReactoryKnowledgeBaseModule: Reactory.Server.IReactoryModule = {
   id: 'reactory-kb',
@@ -19,6 +20,7 @@ const ReactoryKnowledgeBaseModule: Reactory.Server.IReactoryModule = {
     { id: 'reactory-core', version: '1.0.0' }
   ],
   priority: 100,
+  env,
   graphDefinitions: {
     Resolvers: resolvers,
     Types: [...types],
