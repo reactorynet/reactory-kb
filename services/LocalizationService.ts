@@ -12,7 +12,7 @@ import logger from '@reactory/server-core/logging';
 import {
   IKBContent,
   IKBLocalizedContent,
-  IKBLocalizedContentInput,
+  type IKBLocalizedContentInput,
   KBContentType,
   IKBLanguage,
   ITranslationRequest,

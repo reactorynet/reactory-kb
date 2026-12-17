@@ -13,7 +13,7 @@ import {
   IKBContent,
   IAIKnowledgeContext,
   IAIContentSummary,
-  IAICreateArticleInput,
+  type IAICreateArticleInput,
   IAIContentValidation,
   KBContentType,
   KBArticleStatus,

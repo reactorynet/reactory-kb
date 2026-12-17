@@ -10,8 +10,8 @@ import { roles } from '@reactory/server-core/authentication/decorators';
 import { Content } from '@reactory/server-modules/reactory-core/models';
 import logger from '@reactory/server-core/logging';
 import {
-  IKBContent,
-  IKBSearchQuery,
+  type IKBContent,
+  type IKBSearchQuery,
   IKBSearchResult,
   IKBSearchFilters,
   KBContentType,

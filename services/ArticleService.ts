@@ -11,9 +11,9 @@ import { Content } from '@reactory/server-modules/reactory-core/models';
 import logger from '@reactory/server-core/logging';
 import {
   IKBContent,
-  ICreateArticleInput,
-  IUpdateArticleInput,
-  IArticleFilter,
+  type ICreateArticleInput,
+  type IUpdateArticleInput,
+  type IArticleFilter,
   KBContentType,
   KBArticleStatus,
   IArticleVersion,

@@ -10,7 +10,7 @@ import { roles } from '@reactory/server-core/authentication/decorators';
 import { Content } from '@reactory/server-modules/reactory-core/models';
 import logger from '@reactory/server-core/logging';
 import {
-  IKBContent,
+  type IKBContent,
   KBContentType,
   KBVisibility,
   KBPermissionLevel,

@@ -12,8 +12,8 @@ import type { IKBContentDocument } from '../models';
 import logger from '@reactory/server-core/logging';
 import {
   IKBContent,
-  ICreateKBInput,
-  IUpdateKBInput,
+  type ICreateKBInput,
+  type IUpdateKBInput,
   IKBFilter,
   IKBStats,
   KBContentType,

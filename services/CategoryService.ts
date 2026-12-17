@@ -12,7 +12,7 @@ import logger from '@reactory/server-core/logging';
 import {
   IKBContent,
   KBContentType,
-  ICategoryInput,
+  type ICategoryInput,
   ICategoryTreeNode,
   ICategoryStats,
 } from '../types';
