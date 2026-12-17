@@ -645,5 +645,5 @@ class LocalizationService implements ILocalizationService {
 }
 
 export default LocalizationService;
-export { ILocalizationService };
+export type { ILocalizationService };
 

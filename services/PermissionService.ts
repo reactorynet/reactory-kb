@@ -531,5 +531,5 @@ class PermissionService implements IPermissionService {
 }
 
 export default PermissionService;
-export { IPermissionService };
+export type { IPermissionService };
 

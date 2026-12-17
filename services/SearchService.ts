@@ -481,5 +481,5 @@ class SearchService implements ISearchService {
 }
 
 export default SearchService;
-export { ISearchService };
+export type { ISearchService };
 
