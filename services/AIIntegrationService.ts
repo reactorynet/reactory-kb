@@ -689,5 +689,5 @@ class AIIntegrationService implements IAIIntegrationService {
 }
 
 export default AIIntegrationService;
-export { IAIIntegrationService };
+export type { IAIIntegrationService };
 

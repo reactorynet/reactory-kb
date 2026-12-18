@@ -587,5 +587,5 @@ class CategoryService implements ICategoryService {
 }
 
 export default CategoryService;
-export { ICategoryService };
+export type { ICategoryService };
 

@@ -808,5 +808,5 @@ class ArticleService implements IArticleService {
 }
 
 export default ArticleService;
-export { IArticleService };
+export type { IArticleService };
 

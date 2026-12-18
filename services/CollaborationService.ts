@@ -543,5 +543,5 @@ class CollaborationService implements ICollaborationService {
 }
 
 export default CollaborationService;
-export { ICollaborationService };
+export type { ICollaborationService };
 
