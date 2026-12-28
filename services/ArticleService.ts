@@ -240,6 +240,11 @@ class ArticleService implements IArticleService {
         description: input.description,
         content: input.content,
         contentType: KBContentType.ARTICLE,
+        // `knowledgeBase` is the field the KB's own readers query on (getKBArticles,
+        // getKBStatistics, getKBCategories, deleteKnowledgeBase,
+        // AIIntegrationService.getArticlesForAI). `parent` is kept for the
+        // parent/hierarchy reads (buildQuery). Both must be written.
+        knowledgeBase: input.kbId,
         parent: input.kbId,
         lng: input.lng || 'en',
         tags: input.tags || [],
