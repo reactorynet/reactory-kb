@@ -85,7 +85,22 @@ const KBContentSchema = new mongoose.Schema<IKBContentDocument>({
   bookmarks: [{ type: ObjectId, ref: 'KBBookmark' }],
 
   // ── Hierarchical / book-style content ────────────────────────────────────
+  //
+  // `parent` is the owning knowledge base for an article: ArticleService writes
+  // `parent = kbId` so `buildQuery` can filter on it. It therefore cannot also
+  // carry the parent ARTICLE, so nesting travels on `parentContent` - the field
+  // the classroom course-package importer writes
+  // (`ReactoryClassroomCoursePackageImport`: `parentContent: parentId ?? undefined`)
+  // and the exporter walks to rebuild the nested `articles[]` tree.
+  //
+  // The path MUST be declared here. The base Content schema has no
+  // `parentContent` and Mongoose runs in strict mode, so an undeclared path is
+  // dropped silently on create/save - which is how every imported child article
+  // lost its parent link (REACTORY-302016408/20261231/2999155702). `children`
+  // is kept for schema compatibility only; the exporter reconstructs nesting
+  // from the `parentContent` chain, so it is not the source of truth.
   parent: { type: ObjectId, ref: 'Content' },
+  parentContent: { type: ObjectId, ref: 'Content', index: true },
   children: [{ type: ObjectId, ref: 'Content' }],
   order: { type: Number, default: 0 },
 });

@@ -1,0 +1,1518 @@
+From 4390b821b60eaa368f53050829cfc0e1aec027e5 Mon Sep 17 00:00:00 2001
+From: Reactor AI <reactor@reactory.net>
+Date: Thu, 31 Dec 2026 10:39:00 +0200
+Subject: [PATCH] fix(classroom): export nested article children, verify the kb
+ filter, repair stale parentContent (P1-FIX-05)
+
+Three things, all REACTORY-302016408/20261231/2999155702:
+
+1. The exporter walked parentContent UP only, so a nested child that no lesson
+   references was never read and dropped from the package (3 of 4 articles in the
+   sample). buildContentSections now walks the hierarchy DOWN after the ancestor
+   pass: attachDescendantArticles lists each emitted article's children by
+   parentContent and attaches them recursively (depth cap, per-path cycle set,
+   attached set), children ordered by order then title.
+
+2. The children lookup is NOT trusted. listArticles has always existed and an older
+   kb buildQuery IGNORES keys it does not know - it answers { contentType: 'article'
+   } with no knowledge-base or tenant restriction, i.e. up to 200 articles from any
+   KB. fetchArticleChildren now keeps only rows whose parentContent really is the
+   requested parent (isChildOf), reports article_children_filter_ignored when the
+   kb returned rows that are none of them children, and reports
+   article_children_unreadable when the lookup throws (the export still succeeds).
+   Merge order of the two halves can no longer corrupt an export.
+
+3. A hash-identical article is no longer skipped blindly: when its parentContent
+   disagrees with the package, the importer writes the LINK only (create + update,
+   dryRun-safe, counted as updated, warned as article_link_repaired). Re-parenting
+   is not a content rewrite, so a re-seed of an already-seeded KB heals its orphans
+   instead of leaving them un-nested forever.
+---
+ .../ReactoryClassroomCoursePackageImport.ts   |  56 +-
+ .../ReactoryClassroomCoursePackageService.ts  | 206 ++++++
+ ...actoryClassroomCoursePackageImport.test.ts |  78 ++
+ ...oryClassroomCoursePackageRoundTrip.test.ts | 681 ++++++++++++++++++
+ ...ctoryClassroomCoursePackageService.test.ts | 301 +++++++-
+ 5 files changed, 1319 insertions(+), 3 deletions(-)
+ create mode 100644 tests/unit/services/ReactoryClassroomCoursePackageRoundTrip.test.ts
+
+diff --git a/services/ReactoryClassroomCoursePackageImport.ts b/services/ReactoryClassroomCoursePackageImport.ts
+index 2916ba9..eeac3c8 100644
+--- a/services/ReactoryClassroomCoursePackageImport.ts
++++ b/services/ReactoryClassroomCoursePackageImport.ts
+@@ -290,8 +290,26 @@ interface ExistingArticle {
+   id: string;
+   sourceHash: string | null;
+   published: boolean;
++  /**
++   * The article's current `parentContent`, as read back from the KB. Needed to tell a
++   * correctly nested article from an orphaned one when the content hash already matches
++   * (P1-FIX-05 — see the hash-identical branch in `importArticles`).
++   */
++  parentContent: string | null;
+ }
+ 
++/**
++ * The article's `parentContent` as a plain id string (or null). The KB hands back either
++ * an ObjectId, a hex string or nothing at all, depending on how the row was read.
++ */
++const readArticleParentContent = (article: any): string | null => {
++  const raw = article?.parentContent;
++  if (raw === null || raw === undefined) return null;
++  const value = typeof raw === 'object' && typeof raw.toHexString === 'function' ? raw.toHexString() : `${raw}`;
++  const trimmed = value.trim();
++  return trimmed.length > 0 ? trimmed : null;
++};
++
+ // ============================================
+ // IMPORTER
+ // ============================================
+@@ -822,7 +840,34 @@ export class ReactoryClassroomCoursePackageImporter {
+             });
+           }
+         } else {
+-          report.skipped.articles += 1;
++          // The content is unchanged, but the LINKAGE may still be wrong: `parentContent`
++          // is the hierarchy field the exporter walks, and an article imported before it
++          // was persisted (or moved by hand) carries no / a stale parent link. Left
++          // orphaned, the next export drops it from its parent's `children[]` and the
++          // child is gone on the following import (REACTORY-302016408/20261231/2999155702).
++          // Re-parenting is not a content rewrite, so it is repaired in BOTH `create` and
++          // `update`: a re-seed of an already-seeded KB heals instead of staying broken.
++          const expectedParent = parentId ?? null;
++          const currentParent = found.parentContent ?? null;
++          const linkStale = `${currentParent ?? ''}` !== `${expectedParent ?? ''}`;
++
++          if (linkStale) {
++            if (!dryRun) {
++              await articleService?.updateArticle?.(found.id, { parentContent: expectedParent });
++              existing.set(node.key, { ...found, parentContent: expectedParent });
++            }
++            report.updated.articles += 1;
++            report.warnings.push({
++              code: 'article_link_repaired',
++              path: `$.articles[${node.key}]`,
++              message:
++                expectedParent === null
++                  ? `article "${node.key}" is nested under ${currentParent} but the package has it at the top level — the parent link was cleared`
++                  : `article "${node.key}" was not linked to its parent — its parentContent was set to ${expectedParent}`,
++            });
++          } else {
++            report.skipped.articles += 1;
++          }
+ 
+           // The content is unchanged, but the package may ask for it to be published.
+           if (mode === 'update' && node.publish === true && found.published !== true && !dryRun) {
+@@ -832,7 +877,12 @@ export class ReactoryClassroomCoursePackageImporter {
+ 
+         if (id) {
+           byKey[node.key] = id;
+-          existing.set(node.key, { id, sourceHash: hash, published: node.publish === true ? true : (found?.published ?? false) });
++          existing.set(node.key, {
++            id,
++            sourceHash: hash,
++            published: node.publish === true ? true : (found?.published ?? false),
++            parentContent: parentId ?? null,
++          });
+         }
+ 
+         if (node.children && node.children.length > 0) {
+@@ -874,6 +924,7 @@ export class ReactoryClassroomCoursePackageImporter {
+             id,
+             sourceHash: readArticleSourceHash(article),
+             published: article?.published === true,
++            parentContent: readArticleParentContent(article),
+           });
+         }
+       } catch (error) {
+@@ -901,6 +952,7 @@ export class ReactoryClassroomCoursePackageImporter {
+           id: resolved,
+           sourceHash: readArticleSourceHash(article),
+           published: article?.published === true,
++          parentContent: readArticleParentContent(article),
+         });
+       } catch (error) {
+         // The recorded article is gone: it is created again by the walk.
+diff --git a/services/ReactoryClassroomCoursePackageService.ts b/services/ReactoryClassroomCoursePackageService.ts
+index 319fb0c..61ef5be 100644
+--- a/services/ReactoryClassroomCoursePackageService.ts
++++ b/services/ReactoryClassroomCoursePackageService.ts
+@@ -94,6 +94,8 @@ const FORBIDDEN_ID_KEYS = ['_id', 'id', '__v'];
+ 
+ /** The deepest ancestor chain we walk before assuming the KB hierarchy is cyclic. */
+ const MAX_ANCESTOR_DEPTH = 20;
++/** Page size for the downward children lookup (`parentContent` filter). */
++const ARTICLE_CHILDREN_LIMIT = 200;
+ 
+ const MS_PER_DAY = 24 * 60 * 60 * 1000;
+ 
+@@ -119,6 +121,18 @@ interface ArticleLike {
+ 
+ interface ArticleServiceLike {
+   getArticle?: (id: string) => Promise<ArticleLike>;
++  /**
++   * Direct children of an article (`parentContent` filter, P1-FIX-05). Optional only so a
++   * context that hands over a stub without it does not blow up.
++   *
++   * The filter itself needs the kb half of P1-FIX-05 (`IArticleFilter.parentContentId` +
++   * the `parentContent` clause in `ArticleService.buildQuery`). `listArticles` has always
++   * existed, and an older `buildQuery` IGNORES keys it does not know: it answers
++   * `{ contentType: 'article' }`, i.e. a page of up to `limit` articles from ANY
++   * knowledge base. The exporter therefore never trusts the filter - see
++   * `fetchArticleChildren`, which re-checks every row's `parentContent` before use.
++   */
++  listArticles?: (filter: { parentContentId?: string; limit?: number }) => Promise<ArticleLike[]>;
+ }
+ 
+ /** State shared while the `articles[]` tree is assembled. */
+@@ -128,6 +142,12 @@ interface ArticleBuildState {
+   keyById: Map<string, string>;
+   nodeById: Map<string, CoursePackageArticle>;
+   loaded: Map<string, ArticleLike | null>;
++  /** `parentContent` id -> that article's direct children (the downward walk's cache). */
++  childrenLoaded: Map<string, ArticleLike[]>;
++  /** Article ids already nested under a parent node — never attached twice. */
++  attached: Set<string>;
++  /** Article ids whose subtree the downward walk has already walked. */
++  descended: Set<string>;
+ }
+ 
+ export interface CoursePackageExportOptions {
+@@ -643,6 +663,9 @@ export class ReactoryClassroomCoursePackageService implements Reactory.Service.I
+       keyById: new Map(),
+       nodeById: new Map(),
+       loaded: new Map(),
++      childrenLoaded: new Map(),
++      attached: new Set(),
++      descended: new Set(),
+     };
+ 
+     const modules: CoursePackageModule[] = [];
+@@ -762,9 +785,188 @@ export class ReactoryClassroomCoursePackageService implements Reactory.Service.I
+       });
+     }
+ 
++    // The ancestor walk above only reaches what a lesson points at (or one of its
++    // ANCESTORS). Everything hanging UNDER an emitted article travels as well, nested
++    // under its parent (P1-FIX-05).
++    await this.attachDescendantArticles(state, warnings);
++
+     return { articles: state.roots, modules };
+   }
+ 
++  /**
++   * Walk the article hierarchy DOWN from every emitted root, attaching each
++   * descendant under its parent's `children[]`.
++   *
++   * `articleKeyForLesson` walks `parentContent` UP from the article a lesson names, so
++   * a nested article that no lesson references used to be dropped from the package -
++   * and with it its whole subtree. The sample course package is exactly that shape
++   * (`linear-equations-worked` is only a `children` entry of `linear-equations`), so
++   * export -> import -> export read 3 of 4 articles and the nesting did not survive
++   * (REACTORY-302016408/20261231/2999155702).
++   */
++  private async attachDescendantArticles(
++    state: ArticleBuildState,
++    warnings: CoursePackageIssue[],
++  ): Promise<void> {
++    const emitted = Array.from(state.nodeById.entries());
++
++    for (const [articleId, node] of emitted) {
++      if (state.roots.includes(node) === false) continue;
++      if (state.descended.has(articleId)) continue;
++
++      state.descended.add(articleId);
++      await this.attachDescendants(articleId, node, state, warnings, new Set<string>([articleId]), 1);
++    }
++
++    this.sortArticleChildren(state.roots);
++  }
++
++  /**
++   * Attach one article's descendants recursively. Guarded three ways so a broken
++   * `parentContent` can never spin: the depth cap, the ids on the path walked so far
++   * (a cycle), and `state.attached` (an article is nested under one parent only).
++   */
++  private async attachDescendants(
++    articleId: string,
++    node: CoursePackageArticle,
++    state: ArticleBuildState,
++    warnings: CoursePackageIssue[],
++    path: Set<string>,
++    depth: number,
++  ): Promise<void> {
++    if (depth > MAX_ANCESTOR_DEPTH) return;
++
++    const children = await this.fetchArticleChildren(articleId, state, warnings);
++
++    for (const child of children) {
++      const childId = `${child?._id ?? child?.id ?? ''}`.trim();
++      if (childId.length === 0) continue;
++      if (path.has(childId)) continue;
++
++      const childNode = this.toArticleNode(child, state, warnings);
++
++      if (state.attached.has(childId) === false) {
++        state.attached.add(childId);
++
++        const siblings = node.children || [];
++        if (siblings.includes(childNode) === false) siblings.push(childNode);
++        node.children = siblings;
++
++        // A nested article belongs under its parent, not at the top level.
++        const rootIndex = state.roots.indexOf(childNode);
++        if (rootIndex >= 0) state.roots.splice(rootIndex, 1);
++      }
++
++      if (state.descended.has(childId)) continue;
++
++      state.descended.add(childId);
++      path.add(childId);
++      await this.attachDescendants(childId, childNode, state, warnings, path, depth + 1);
++      path.delete(childId);
++    }
++  }
++
++  /**
++   * The direct children of an article, read once through the KB (cached per id).
++   *
++   * The lookup needs the kb half of P1-FIX-05. `listArticles` has existed for ever, but
++   * an older `buildQuery` ignores keys it does not know - it answers
++   * `{ contentType: 'article' }` with NO knowledge-base or tenant restriction, so a
++   * filter passed in would come back as a page of up to `limit` unrelated articles from
++   * any KB. Every row is therefore re-checked against `parentContent` before it is used:
++   * only a real child of `parentId` can become a child in the package, whatever the kb
++   * does with the filter. The merge order of the two halves cannot corrupt an export.
++   */
++  private async fetchArticleChildren(
++    parentId: string,
++    state: ArticleBuildState,
++    warnings: CoursePackageIssue[],
++  ): Promise<ArticleLike[]> {
++    const cached = state.childrenLoaded.get(parentId);
++    if (cached) return cached;
++
++    let children: ArticleLike[] = [];
++    const service = this.articleService();
++    const path = `$.articles.${state.keyById.get(parentId) ?? parentId}`;
++
++    if (service && typeof service.listArticles === 'function') {
++      try {
++        const rows = await service.listArticles({
++          parentContentId: parentId,
++          limit: ARTICLE_CHILDREN_LIMIT,
++        });
++        const candidates = (Array.isArray(rows) ? rows : []).filter(Boolean) as ArticleLike[];
++        children = candidates.filter((row) => this.isChildOf(row, parentId));
++
++        // Rows came back but none of them is a child of this article: the kb ignored
++        // the filter (an un-updated kb module), or its children are hidden from this
++        // caller. Either way the subtree cannot be exported - say so instead of
++        // silently dropping it.
++        if (candidates.length > 0 && children.length === 0) {
++          warnings.push({
++            code: 'article_children_filter_ignored',
++            path,
++            message:
++              `the knowledge base returned ${candidates.length} article(s) when asked for the ` +
++              `children of article ${parentId}, but none of them has that parentContent - the kb ` +
++              `module does not honour the parentContent filter, so the nested articles of this ` +
++              `article could not be exported`,
++          });
++        }
++      } catch (error) {
++        logger.warn('Course package: article children could not be read', {
++          parentId,
++          error: (error as Error)?.message,
++        });
++        warnings.push({
++          code: 'article_children_unreadable',
++          path,
++          message:
++            `the children of article ${parentId} could not be read (${
++              (error as Error)?.message || 'unknown error'
++            }) - the nested articles under it were not exported`,
++        });
++        children = [];
++      }
++    }
++
++    state.childrenLoaded.set(parentId, children);
++    return children;
++  }
++
++  /**
++   * True only when the row really is a child of `parentId`. This is the check that makes
++   * the downward walk independent of the kb module's version: a row the kb returned but
++   * that points at another parent (or at no parent at all - the shape an unfiltered
++   * `listArticles` page has) is discarded, so it can never be attached to the wrong
++   * article or dragged in from another knowledge base.
++   */
++  private isChildOf(row: ArticleLike | null | undefined, parentId: string): boolean {
++    const wanted = `${parentId ?? ''}`.trim();
++    if (wanted.length === 0) return false;
++
++    const actual = `${row?.parentContent ?? ''}`.trim();
++    return actual.length > 0 && actual === wanted;
++  }
++
++  /** Children in a stable order (the KB's own `order`, then title). */
++  private sortArticleChildren(nodes: CoursePackageArticle[]): void {
++    if (!Array.isArray(nodes)) return;
++
++    nodes.forEach((node) => {
++      const children = node.children || [];
++      if (children.length > 1) {
++        children.sort((left, right) => {
++          const byOrder = (left.order ?? 0) - (right.order ?? 0);
++          if (byOrder !== 0) return byOrder;
++          return `${left.title}`.localeCompare(`${right.title}`);
++        });
++        node.children = children;
++      }
++      this.sortArticleChildren(node.children || []);
++    });
++  }
++
+   /** The package lesson type for a stored lesson type value (`article` → `ARTICLE`). */
+   private lessonTypeName(value: unknown): CoursePackageLesson['type'] | null {
+     const raw = `${value ?? ''}`.trim();
+@@ -871,10 +1073,14 @@ export class ReactoryClassroomCoursePackageService implements Reactory.Service.I
+     for (let index = chain.length - 1; index >= 0; index -= 1) {
+       const node = this.toArticleNode(chain[index], state, warnings);
+ 
++      const nodeId = `${chain[index]?._id ?? chain[index]?.id ?? ''}`.trim();
++
+       if (parentNode) {
+         const children = parentNode.children || [];
+         if (children.includes(node) === false) children.push(node);
+         parentNode.children = children;
++        // Nested here: the downward walk must not attach it a second time.
++        if (nodeId.length > 0) state.attached.add(nodeId);
+       } else if (state.roots.includes(node) === false) {
+         state.roots.push(node);
+       }
+diff --git a/tests/unit/services/ReactoryClassroomCoursePackageImport.test.ts b/tests/unit/services/ReactoryClassroomCoursePackageImport.test.ts
+index 4f199e2..ceb4b8b 100644
+--- a/tests/unit/services/ReactoryClassroomCoursePackageImport.test.ts
++++ b/tests/unit/services/ReactoryClassroomCoursePackageImport.test.ts
+@@ -815,6 +815,84 @@ describe('ReactoryClassroomCoursePackageService.importCoursePackage (P1-11)', ()
+     expect(harness.articleService.updateArticle).not.toHaveBeenCalled();
+   });
+ 
++  // ------------------------------------------------- linkage-only repair (P1-FIX-05, N1)
++  //
++  // An article imported before `parentContent` was persisted (the KB 6b3531351a58d3f92d8d0a94
++  // of the P1 acceptance run) has the right content hash and NO parent link. The hash-identical
++  // branch used to skip it, so a re-seed left the child orphaned and the export stayed at
++  // 3 of 4 articles. Re-parenting is not a content rewrite, so it is repaired in every mode.
++
++  it('re-links a hash-identical child whose parentContent is missing (mode: create)', async () => {
++    const harness = buildHarness();
++    const document = buildDocument();
++
++    await harness.service.importCoursePackage(document, { now: NOW });
++
++    const parentRow = harness.state.articles[0];
++    const childRow = harness.state.articles[1];
++    // the seeded-KB shape: content and hash right, parent link gone
++    childRow.parentContent = undefined;
++    harness.articleService.updateArticle.mockClear();
++    harness.articleService.createArticle.mockClear();
++
++    const report = await harness.service.importCoursePackage(document, { now: NOW });
++
++    expect(report.valid).toBe(true);
++    expect(report.created.articles).toBe(0);
++    expect(harness.articleService.createArticle).not.toHaveBeenCalled();
++
++    // exactly ONE write: the child's parentContent, and nothing else on the document
++    expect(harness.articleService.updateArticle).toHaveBeenCalledTimes(1);
++    const [updatedId, patch] = harness.articleService.updateArticle.mock.calls[0];
++    expect(updatedId).toBe(childRow._id);
++    expect(patch).toEqual({ parentContent: parentRow._id });
++    expect(report.updated.articles).toBe(1);
++    expect(report.skipped.articles).toBe(1);
++    expect(report.warnings.map((issue) => issue.code)).toContain('article_link_repaired');
++
++    // the link is back, and a third import has nothing left to do
++    expect(childRow.parentContent).toBe(parentRow._id);
++    harness.articleService.updateArticle.mockClear();
++    const third = await harness.service.importCoursePackage(document, { now: NOW });
++    expect(third.updated.articles).toBe(0);
++    expect(harness.articleService.updateArticle).not.toHaveBeenCalled();
++  });
++
++  it('clears a stale parentContent when the package has the article at the top level', async () => {
++    const harness = buildHarness();
++    const document = buildDocument();
++
++    await harness.service.importCoursePackage(document, { now: NOW });
++    const parentRow = harness.state.articles[0];
++    // the parent was wrongly nested under something else, in the KB
++    parentRow.parentContent = 'some-stale-parent-id';
++    harness.articleService.updateArticle.mockClear();
++
++    const report = await harness.service.importCoursePackage(document, { now: NOW, mode: 'update' });
++
++    expect(report.valid).toBe(true);
++    expect(harness.articleService.updateArticle).toHaveBeenCalledWith(parentRow._id, {
++      parentContent: null,
++    });
++    expect(parentRow.parentContent).toBeNull();
++    expect(report.warnings.map((issue) => issue.code)).toContain('article_link_repaired');
++  });
++
++  it('predicts the link repair under dryRun and writes nothing', async () => {
++    const harness = buildHarness();
++    const document = buildDocument();
++
++    await harness.service.importCoursePackage(document, { now: NOW });
++    harness.state.articles[1].parentContent = undefined;
++    harness.articleService.updateArticle.mockClear();
++
++    const report = await harness.service.importCoursePackage(document, { now: NOW, dryRun: true });
++
++    expect(report.updated.articles).toBe(1);
++    expect(harness.articleService.updateArticle).not.toHaveBeenCalled();
++    expect(harness.state.articles[1].parentContent).toBeUndefined();
++  });
++
+   it('mode create does NOT rewrite an article that changed — it skips it and warns', async () => {
+     const harness = buildHarness();
+     const document = buildDocument();
+diff --git a/tests/unit/services/ReactoryClassroomCoursePackageRoundTrip.test.ts b/tests/unit/services/ReactoryClassroomCoursePackageRoundTrip.test.ts
+new file mode 100644
+index 0000000..43cd66d
+--- /dev/null
++++ b/tests/unit/services/ReactoryClassroomCoursePackageRoundTrip.test.ts
+@@ -0,0 +1,681 @@
++/**
++ * REACTORY-302016408/20261231/2999155702 (P1-FIX-05) — export -> import -> export round trip.
++ *
++ * The ticket's acceptance criterion is "children preserved both ways": exporting a course
++ * whose KB holds a nested child article must emit the child under its parent's `children`,
++ * and importing that package into a NEW course/KB must recreate the nesting so a second
++ * export agrees with the first.
++ *
++ * The failure this pins: `articleKeyForLesson` walks `parentContent` UP from the article a
++ * lesson names, so it reaches that article and its ANCESTORS and never a DESCENDANT. In the
++ * sample package `linear-equations-worked` is named by no lesson - it exists only as a
++ * `children` entry of `linear-equations` - so the export emitted `children: []` for the
++ * parent and dropped the child (3 of 4 articles), and the import that followed created 3.
++ *
++ * Both directions run through the REAL services (`exportCourse`, `importCoursePackage` ->
++ * ReactoryClassroomCoursePackageImporter); only the peer services and repositories are
++ * in-memory fakes that really store what they are handed, so the second export sees what the
++ * import actually wrote.
++ */
++
++jest.mock('@reactory/server-core/logging');
++
++jest.mock('../../../models/ReactoryClassroomCoursePackage', () => ({ __esModule: true, default: null }));
++
++jest.mock('../../../models', () => ({
++  ReactoryClassroomDataSource: { getRepository: jest.fn() },
++  ReactoryClassroomCourse: jest.fn(),
++  ReactoryClassroomCourseModule: jest.fn(),
++  ReactoryClassroomAssignment: jest.fn(),
++  ReactoryClassroomLesson: jest.fn(),
++  ReactoryClassroomLessonProgress: jest.fn(),
++  ReactoryClassroomEnrollment: jest.fn(),
++  ReactoryClassroomMarkbook: jest.fn(),
++  ReactoryClassroomMarkbookColumn: jest.fn(),
++  ReactoryClassroomCourseStatus: {
++    DRAFT: 'draft',
++    PUBLISHED: 'published',
++    IN_PROGRESS: 'in_progress',
++    COMPLETED: 'completed',
++    ARCHIVED: 'archived',
++    CANCELLED: 'cancelled',
++  },
++  ReactoryClassroomAssignmentStatus: {
++    DRAFT: 'draft',
++    PUBLISHED: 'published',
++    CLOSED: 'closed',
++    ARCHIVED: 'archived',
++  },
++  ReactoryClassroomAssignmentType: {
++    ESSAY: 'essay',
++    QUIZ: 'quiz',
++    PROJECT: 'project',
++    PRESENTATION: 'presentation',
++    DISCUSSION: 'discussion',
++    CODE_REVIEW: 'code_review',
++    PEER_REVIEW: 'peer_review',
++    FILE_UPLOAD: 'file_upload',
++    EXTERNAL_LINK: 'external_link',
++  },
++  ReactoryClassroomLessonType: {
++    ARTICLE: 'article',
++    ARTIFACT: 'artifact',
++    FILE: 'file',
++    ASSIGNMENT: 'assignment',
++  },
++}));
++
++import {
++  ReactoryClassroomAssignment,
++  ReactoryClassroomCourse,
++  ReactoryClassroomCourseModule,
++  ReactoryClassroomDataSource,
++  ReactoryClassroomEnrollment,
++  ReactoryClassroomLesson,
++  ReactoryClassroomLessonProgress,
++  ReactoryClassroomMarkbook,
++  ReactoryClassroomMarkbookColumn,
++} from '../../../models';
++import ReactoryClassroomCoursePackageService from '../../../services/ReactoryClassroomCoursePackageService';
++import type { CoursePackageArticle, CoursePackageDocument } from '../../../services/coursePackage';
++
++const NOW = new Date('2026-12-31T12:00:00.000Z');
++
++const COURSE_ID = 'course-algebra-10';
++const COURSE_CODE = 'ALG10-FND';
++const KB_SLUG = `course-${COURSE_CODE}`;
++const KB_ID = 'kb-source';
++
++const PARENT_ID = 'art-linear-equations';
++const CHILD_ID = 'art-linear-equations-worked';
++const INEQUALITIES_ID = 'art-inequalities';
++const QUADRATICS_ID = 'art-quadratics-intro';
++
++const PARENT_KEY = 'linear-equations';
++const CHILD_KEY = 'worked-examples-solving-linear-equations';
++const INEQUALITIES_KEY = 'inequalities';
++const QUADRATICS_KEY = 'quadratics-an-introduction';
++
++/** The articles of the source KB: a parent with a child NO lesson references, plus 2 roots. */
++const sourceArticles = () => [
++  {
++    _id: PARENT_ID,
++    id: PARENT_ID,
++    kbId: KB_ID,
++    title: 'Linear Equations',
++    slug: 'linear-equations',
++    description: 'Solving for x.',
++    content: '# Linear Equations\n\nSolve for x.',
++    lng: 'en',
++    tags: [],
++    categories: [],
++    localizedContent: [],
++    order: 1,
++    published: true,
++    parentContent: null,
++    createdBy: 'tutor-1',
++  },
++  {
++    // Named by no lesson: it travels only as a child of PARENT_ID.
++    _id: CHILD_ID,
++    id: CHILD_ID,
++    kbId: KB_ID,
++    title: 'Worked Examples: Solving Linear Equations',
++    slug: 'linear-equations-worked',
++    description: 'Step-by-step solutions.',
++    content: '# Worked Examples\n\n3x + 5 = 17 gives x = 4.',
++    lng: 'en',
++    tags: [],
++    categories: [],
++    localizedContent: [],
++    order: 2,
++    published: true,
++    parentContent: PARENT_ID,
++    createdBy: 'tutor-1',
++  },
++  {
++    _id: INEQUALITIES_ID,
++    id: INEQUALITIES_ID,
++    kbId: KB_ID,
++    title: 'Inequalities',
++    slug: 'inequalities',
++    description: 'Reading inequality signs.',
++    content: '# Inequalities\n\nx > 3.',
++    lng: 'en',
++    tags: [],
++    categories: [],
++    localizedContent: [],
++    order: 3,
++    published: true,
++    parentContent: null,
++    createdBy: 'tutor-1',
++  },
++  {
++    _id: QUADRATICS_ID,
++    id: QUADRATICS_ID,
++    kbId: KB_ID,
++    title: 'Quadratics: An Introduction',
++    slug: 'quadratics-intro',
++    description: 'Squares and roots.',
++    content: '# Quadratics\n\nx^2 + 3x + 2 = 0.',
++    lng: 'en',
++    tags: [],
++    categories: [],
++    localizedContent: [],
++    order: 4,
++    published: true,
++    parentContent: null,
++    createdBy: 'tutor-1',
++  },
++];
++
++const buildHarness = () => {
++  const state: any = {
++    kbs: [{ _id: KB_ID, slug: KB_SLUG, title: `Knowledge base ${KB_SLUG}`, description: '' }],
++    articles: sourceArticles(),
++    courses: [
++      {
++        id: COURSE_ID,
++        clientKey: 'booktutor',
++        code: COURSE_CODE,
++        title: 'Grade 10 Algebra Foundations',
++        description: 'Linear equations and inequalities.',
++        courseType: 'standard',
++        gradeLevel: 'Grade 10',
++        academicYear: 2026,
++        maxStudents: 30,
++        currentStudents: 4,
++        tags: [],
++        prerequisites: [],
++        termWeights: {},
++        settings: {},
++        thumbnailUrl: null,
++        status: 'published',
++        instructorId: 'tutor-1',
++        instructorIds: ['tutor-1'],
++        organizationId: 'org-1',
++        createdAt: new Date('2026-11-01T00:00:00.000Z'),
++        updatedAt: new Date('2026-12-01T00:00:00.000Z'),
++        createdBy: 'tutor-1',
++        updatedBy: 'tutor-1',
++      },
++    ],
++    modules: [
++      {
++        id: 'module-1',
++        clientKey: 'booktutor',
++        courseId: COURSE_ID,
++        title: 'Module 1 — Equations',
++        description: null,
++        ordinal: 1,
++        isPublished: true,
++        createdAt: new Date('2026-11-01T00:00:00.000Z'),
++      },
++    ],
++    // Only the three ROOT articles are named by a lesson.
++    lessons: [
++      {
++        id: 'lesson-1',
++        clientKey: 'booktutor',
++        courseId: COURSE_ID,
++        moduleId: 'module-1',
++        title: 'Solving Linear Equations',
++        description: null,
++        lessonType: 'article',
++        contentRef: PARENT_ID,
++        contentMeta: null,
++        ordinal: 1,
++        isRequired: true,
++        isPublished: true,
++        isPreview: false,
++        estimatedMinutes: 20,
++        createdAt: new Date('2026-11-02T00:00:00.000Z'),
++        updatedAt: new Date('2026-11-02T00:00:00.000Z'),
++        createdBy: 'tutor-1',
++        updatedBy: 'tutor-1',
++      },
++      {
++        id: 'lesson-2',
++        clientKey: 'booktutor',
++        courseId: COURSE_ID,
++        moduleId: 'module-1',
++        title: 'Inequalities',
++        description: null,
++        lessonType: 'article',
++        contentRef: INEQUALITIES_ID,
++        contentMeta: null,
++        ordinal: 2,
++        isRequired: true,
++        isPublished: true,
++        isPreview: false,
++        estimatedMinutes: 20,
++        createdAt: new Date('2026-11-02T00:00:00.000Z'),
++        updatedAt: new Date('2026-11-02T00:00:00.000Z'),
++        createdBy: 'tutor-1',
++        updatedBy: 'tutor-1',
++      },
++      {
++        id: 'lesson-3',
++        clientKey: 'booktutor',
++        courseId: COURSE_ID,
++        moduleId: 'module-1',
++        title: 'Quadratics',
++        description: null,
++        lessonType: 'article',
++        contentRef: QUADRATICS_ID,
++        contentMeta: null,
++        ordinal: 3,
++        isRequired: true,
++        isPublished: true,
++        isPreview: false,
++        estimatedMinutes: 20,
++        createdAt: new Date('2026-11-02T00:00:00.000Z'),
++        updatedAt: new Date('2026-11-02T00:00:00.000Z'),
++        createdBy: 'tutor-1',
++        updatedBy: 'tutor-1',
++      },
++    ],
++    assignments: [],
++    markbooks: [{ id: 'markbook-1', courseId: COURSE_ID, createdAt: new Date() }],
++    templates: [],
++    columns: [],
++    seq: 0,
++  };
++
++  const nextId = (prefix: string): string => `${prefix}-${(state.seq += 1)}`;
++
++  // ---- the KB article service: really stores what createArticle/updateArticle write ----
++  const articleService = {
++    createArticle: jest.fn(async (input: any) => {
++      const row: any = {
++        _id: nextId('article'),
++        id: undefined,
++        kbId: input.kbId,
++        title: input.title,
++        slug: `${input.title}`.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
++        description: input.description ?? null,
++        content: input.content ?? '',
++        lng: input.lng ?? 'en',
++        tags: input.tags ?? [],
++        categories: input.categories ?? [],
++        localizedContent: input.localizedContent ?? [],
++        order: input.order ?? 0,
++        published: false,
++        // the field P1-FIX-05 is about
++        parentContent: input.parentContent ?? null,
++        createdBy: 'tutor-1',
++      };
++      row.id = row._id;
++      state.articles.push(row);
++      return row;
++    }),
++    updateArticle: jest.fn(async (id: string, input: any) => {
++      const row = state.articles.find((candidate: any) => candidate._id === id);
++      if (!row) throw new Error(`Article ${id} not found`);
++      Object.assign(row, input);
++      return row;
++    }),
++    publishArticle: jest.fn(async (id: string) => {
++      const row = state.articles.find((candidate: any) => candidate._id === id);
++      if (row) row.published = true;
++      return row;
++    }),
++    getArticle: jest.fn(async (id: string) => {
++      const row = state.articles.find((candidate: any) => candidate._id === id);
++      if (!row) throw new Error(`Article ${id} not found`);
++      return row;
++    }),
++    /** The downward half the exporter now uses: an article's direct children. */
++    listArticles: jest.fn(async (filter: any = {}) => {
++      const rows = state.articles.filter((candidate: any) => {
++        if (filter.parentContentId && `${candidate.parentContent ?? ''}` !== `${filter.parentContentId}`) {
++          return false;
++        }
++        if (filter.knowledgeBaseId && candidate.kbId !== filter.knowledgeBaseId) return false;
++        return true;
++      });
++      return rows;
++    }),
++  };
++
++  const kbService = {
++    getKnowledgeBaseBySlug: jest.fn(async (slug: string) => {
++      const kb = state.kbs.find((candidate: any) => candidate.slug === slug);
++      if (!kb) throw new Error(`Knowledge base with slug "${slug}" not found`);
++      return kb;
++    }),
++    createKnowledgeBase: jest.fn(async (input: any) => {
++      const row: any = { _id: nextId('kb'), ...input };
++      state.kbs.push(row);
++      return row;
++    }),
++    getKBArticles: jest.fn(async (kbId: string) =>
++      state.articles.filter((candidate: any) => candidate.kbId === kbId),
++    ),
++  };
++
++  const courseService = {
++    getCourse: jest.fn(async (id: string) =>
++      state.courses.find((candidate: any) => candidate.id === id) || null,
++    ),
++    createCourse: jest.fn(async (input: any) => {
++      const row: any = { id: nextId('course'), status: 'draft', settings: {}, ...input };
++      state.courses.push(row);
++      state.markbooks.push({ id: `markbook-${row.id}`, courseId: row.id, createdAt: new Date() });
++      return row;
++    }),
++    updateCourse: jest.fn(async (id: string, input: any) => {
++      const row = state.courses.find((candidate: any) => candidate.id === id);
++      if (!row) throw new Error(`Course with id ${id} not found`);
++      Object.assign(row, input);
++      return row;
++    }),
++    publishCourse: jest.fn(async (id: string) => {
++      const row = state.courses.find((candidate: any) => candidate.id === id);
++      if (row) row.status = 'published';
++      return row;
++    }),
++  };
++
++  const lessonService = {
++    saveModule: jest.fn(async (input: any) => {
++      const row: any = { id: nextId('module'), ...input };
++      state.modules.push(row);
++      return row;
++    }),
++    saveLesson: jest.fn(async (input: any) => {
++      const row: any = { id: nextId('lesson'), ...input };
++      state.lessons.push(row);
++      return row;
++    }),
++    deleteLesson: jest.fn(async () => true),
++    deleteModule: jest.fn(async () => true),
++  };
++
++  const assignmentService = {
++    createAssignment: jest.fn(async (input: any) => {
++      const row: any = { id: nextId('assignment'), status: 'draft', ...input };
++      state.assignments.push(row);
++      return row;
++    }),
++    updateAssignment: jest.fn(async (id: string, input: any) => {
++      const row = state.assignments.find((candidate: any) => candidate.id === id);
++      if (row) Object.assign(row, input);
++      return row;
++    }),
++    publishAssignment: jest.fn(async (id: string) => {
++      const row = state.assignments.find((candidate: any) => candidate.id === id);
++      if (row) row.status = 'published';
++      return row;
++    }),
++  };
++
++  const markbookService = {
++    getTemplates: jest.fn(async () => state.templates),
++    getTemplate: jest.fn(async (id?: string, code?: string) => {
++      if (id) return state.templates.find((t: any) => t.id === id) || null;
++      if (code) return state.templates.find((t: any) => t.code === code) || null;
++      return null;
++    }),
++    createTemplate: jest.fn(async (input: any) => {
++      const row: any = { id: nextId('template'), ...input };
++      state.templates.push(row);
++      return row;
++    }),
++    updateTemplate: jest.fn(async (id: string, input: any) => {
++      const row = state.templates.find((t: any) => t.id === id);
++      if (row) Object.assign(row, input);
++      return row;
++    }),
++    applyMarkbookTemplate: jest.fn(async (markbookId: string) => ({ id: markbookId })),
++  };
++
++  const tenant = (global as any).testHelpers.tenantMetadata;
++
++  const courseRepo = {
++    metadata: tenant('ReactoryClassroomCourse'),
++    findOne: jest.fn(async (options: any = {}) => {
++      const where = options.where || {};
++      if (where.code) return state.courses.find((c: any) => c.code === where.code) || null;
++      if (where.id) return state.courses.find((c: any) => c.id === where.id) || null;
++      return null;
++    }),
++    find: jest.fn(async () => state.courses),
++  };
++
++  const moduleRepo = {
++    metadata: tenant('ReactoryClassroomCourseModule'),
++    find: jest.fn(async (options: any = {}) =>
++      state.modules.filter((m: any) => m.courseId === options.where?.courseId),
++    ),
++    findOne: jest.fn(async () => null),
++  };
++
++  const lessonRepo = {
++    metadata: tenant('ReactoryClassroomLesson'),
++    find: jest.fn(async (options: any = {}) =>
++      state.lessons.filter((l: any) => l.courseId === options.where?.courseId),
++    ),
++    findOne: jest.fn(async () => null),
++  };
++
++  const assignmentRepo = {
++    metadata: tenant('ReactoryClassroomAssignment'),
++    find: jest.fn(async (options: any = {}) =>
++      state.assignments.filter((a: any) => a.courseId === options.where?.courseId),
++    ),
++    findOne: jest.fn(async () => null),
++    update: jest.fn(async () => ({ affected: 1 })),
++  };
++
++  const markbookRepo = {
++    metadata: tenant('ReactoryClassroomMarkbook'),
++    findOne: jest.fn(async (options: any = {}) =>
++      state.markbooks.find((m: any) => m.courseId === options.where?.courseId) || null,
++    ),
++  };
++
++  const markbookColumnRepo = {
++    metadata: tenant('ReactoryClassroomMarkbookColumn'),
++    find: jest.fn(async () => state.columns),
++  };
++
++  const enrollmentRepo = {
++    metadata: tenant('ReactoryClassroomEnrollment'),
++    findOne: jest.fn(async () => null),
++    find: jest.fn(async () => []),
++  };
++
++  (ReactoryClassroomDataSource.getRepository as jest.Mock).mockImplementation((entity: any) => {
++    if (entity === ReactoryClassroomAssignment) return assignmentRepo;
++    if (entity === ReactoryClassroomMarkbook) return markbookRepo;
++    if (entity === ReactoryClassroomMarkbookColumn) return markbookColumnRepo;
++    if (entity === ReactoryClassroomCourseModule) return moduleRepo;
++    if (entity === ReactoryClassroomLesson) return lessonRepo;
++    if (entity === ReactoryClassroomEnrollment) return enrollmentRepo;
++    if (entity === ReactoryClassroomLessonProgress) return enrollmentRepo;
++    if (entity === ReactoryClassroomCourse) return courseRepo;
++    return assignmentRepo;
++  });
++
++  const context: any = {
++    partner: { key: 'booktutor', _id: 'client-1' },
++    user: {
++      _id: 'tutor-1',
++      id: 'tutor-1',
++      firstName: 'Ada',
++      lastName: 'Lovelace',
++      email: 'ada@example.test',
++      roles: ['USER'],
++      memberships: [{ roles: ['ADMIN'], organizationId: 'org-1' }],
++    },
++    models: { ReactoryClassroomCoursePackage: { findOneAndUpdate: jest.fn(async () => ({ _id: 'pkg-1' })) } },
++    getService: jest.fn((fqn: string) => {
++      if (fqn === 'classroom.ReactoryClassroomCourseService@1.0.0') return courseService;
++      if (fqn === 'classroom.ReactoryClassroomLessonService@1.0.0') return lessonService;
++      if (fqn === 'classroom.ReactoryClassroomAssignmentService@1.0.0') return assignmentService;
++      if (fqn === 'classroom.ReactoryClassroomMarkbookService@1.0.0') return markbookService;
++      if (fqn === 'kb.KnowledgeBaseService@1.0.0') return kbService;
++      if (fqn === 'kb.ArticleService@1.0.0') return articleService;
++      if (fqn === 'core.UserService@1.0.0') {
++        return {
++          findUserById: jest.fn(async () => ({
++            _id: 'tutor-1',
++            memberships: [{ roles: ['ADMIN'], organizationId: 'org-1' }],
++          })),
++        };
++      }
++      return null;
++    }),
++    log: jest.fn(),
++    hasRole: jest.fn(() => false),
++  };
++
++  return {
++    state,
++    context,
++    service: new ReactoryClassroomCoursePackageService({} as any, context),
++    articleService,
++    kbService,
++  };
++};
++
++/** The package's view of an articles[] tree, without the noise fields. */
++const treeOf = (articles: CoursePackageArticle[] = []): any[] =>
++  articles.map((article) => ({
++    key: article.key,
++    title: article.title,
++    order: article.order,
++    publish: article.publish,
++    content: article.content,
++    children: treeOf(article.children || []),
++  }));
++
++const findKey = (articles: CoursePackageArticle[] = [], key: string): CoursePackageArticle | undefined => {
++  for (const article of articles) {
++    if (article.key === key) return article;
++    const nested = findKey(article.children || [], key);
++    if (nested) return nested;
++  }
++  return undefined;
++};
++
++const allKeys = (articles: CoursePackageArticle[] = []): string[] =>
++  articles.flatMap((article) => [article.key, ...allKeys(article.children || [])]);
++
++describe('course package export -> import -> export (P1-FIX-05)', () => {
++  beforeEach(() => {
++    jest.clearAllMocks();
++  });
++
++  it('emits the nested child on the first export (the parent has its children, not [])', async () => {
++    const harness = buildHarness();
++
++    const document = await harness.service.exportCourse(COURSE_ID, { now: NOW });
++
++    // 3 lesson-referenced roots + the child that no lesson names = 4 articles
++    expect(document.articles).toHaveLength(3);
++    expect(allKeys(document.articles).sort()).toEqual(
++      [PARENT_KEY, CHILD_KEY, INEQUALITIES_KEY, QUADRATICS_KEY].sort(),
++    );
++
++    const parent = findKey(document.articles, PARENT_KEY)!;
++    expect(parent.children).toHaveLength(1);
++    expect(parent.children![0].key).toBe(CHILD_KEY);
++    expect(parent.children![0].content).toContain('3x + 5 = 17');
++
++    // the child is NOT a root: it travels under its parent only
++    expect(document.articles.map((article) => article.key)).not.toContain(CHILD_KEY);
++  });
++
++  it('keeps the nesting through export -> import -> export (the tree is stable)', async () => {
++    const harness = buildHarness();
++
++    // ---- 1. export the source course -------------------------------------------------
++    const first: CoursePackageDocument = await harness.service.exportCourse(COURSE_ID, { now: NOW });
++
++    // ---- 2. import the package into a NEW course + KB --------------------------------
++    const report = await harness.service.importCoursePackage(first, {
++      codePrefix: 'COPY',
++      now: NOW,
++    });
++
++    expect(report.valid).toBe(true);
++    expect(report.errors).toEqual([]);
++    expect(report.courseCode).toBe(`COPY-${COURSE_CODE}`);
++    expect(report.ids.kbId).toBeTruthy();
++
++    // the child article was created AND linked to its parent
++    const childId = report.ids.articleIds[CHILD_KEY];
++    const parentId = report.ids.articleIds[PARENT_KEY];
++    expect(childId).toBeTruthy();
++    expect(parentId).toBeTruthy();
++
++    const childRow = harness.state.articles.find((article: any) => article._id === childId);
++    expect(childRow).toBeTruthy();
++    expect(`${childRow.parentContent}`).toBe(`${parentId}`);
++
++    // ---- 3. export the imported course again ----------------------------------------
++    const second: CoursePackageDocument = await harness.service.exportCourse(report.ids.courseId, {
++      now: NOW,
++    });
++
++    // the same 4 articles, the same nesting, the same content
++    expect(treeOf(second.articles)).toEqual(treeOf(first.articles));
++    expect(allKeys(second.articles).sort()).toEqual(allKeys(first.articles).sort());
++    expect(findKey(second.articles, PARENT_KEY)!.children!.map((child) => child.key)).toEqual([CHILD_KEY]);
++  });
++
++  it('a kb whose listArticles ignores the parentContent filter cannot pull foreign articles in (B1)', async () => {
++    const harness = buildHarness();
++
++    // An article of ANOTHER knowledge base, and a root article of this KB: exactly what an
++    // un-updated kb `buildQuery` answers with, because it ignores the filter key it does not
++    // know and returns a page of every article it can see.
++    harness.state.articles.push({
++      _id: 'art-other-kb',
++      id: 'art-other-kb',
++      kbId: 'some-other-kb',
++      title: 'Foreign Article',
++      slug: 'foreign-article',
++      content: '# Foreign',
++      lng: 'en',
++      tags: [],
++      categories: [],
++      localizedContent: [],
++      order: 9,
++      published: true,
++      parentContent: null,
++      createdBy: 'someone-else',
++    });
++
++    // the un-updated kb: the filter is accepted and ignored
++    harness.articleService.listArticles = jest.fn(async () => harness.state.articles);
++
++    const report = await harness.service.exportCourseReport(COURSE_ID, { now: NOW });
++
++    const keys = allKeys(report.document.articles);
++    expect(keys.sort()).toEqual([PARENT_KEY, CHILD_KEY, INEQUALITIES_KEY, QUADRATICS_KEY].sort());
++    expect(keys).not.toContain('foreign-article');
++
++    // the real child is still nested under its parent - the walk is not broken by the noise
++    expect(findKey(report.document.articles, PARENT_KEY)!.children!.map((child) => child.key)).toEqual([
++      CHILD_KEY,
++    ]);
++
++    // and the degraded lookup is reported rather than silently trusted
++    expect(report.warnings.map((issue) => issue.code)).toContain('article_children_filter_ignored');
++    expect(report.validation.valid).toBe(true);
++  });
++
++  it('a third export of the imported course is byte-for-byte the second (export is stable)', async () => {
++    const harness = buildHarness();
++
++    const first = await harness.service.exportCourse(COURSE_ID, { now: NOW });
++    const report = await harness.service.importCoursePackage(first, { codePrefix: 'COPY', now: NOW });
++    const second = await harness.service.exportCourse(report.ids.courseId, { now: NOW });
++    const third = await harness.service.exportCourse(report.ids.courseId, { now: NOW });
++
++    expect(treeOf(third.articles)).toEqual(treeOf(second.articles));
++  });
++});
+diff --git a/tests/unit/services/ReactoryClassroomCoursePackageService.test.ts b/tests/unit/services/ReactoryClassroomCoursePackageService.test.ts
+index ed49ab0..f3f7141 100644
+--- a/tests/unit/services/ReactoryClassroomCoursePackageService.test.ts
++++ b/tests/unit/services/ReactoryClassroomCoursePackageService.test.ts
+@@ -90,6 +90,9 @@ const COURSE_ID = '6f1c2a30-1d2c-4a5e-9a10-0b1c2d3e4f50';
+ const ARTICLE_ID = '6754a1c2e4b0a1b2c3d4e5f6';
+ const PARENT_ARTICLE_ID = '6754a1c2e4b0a1b2c3d4e5f7';
+ const UNREADABLE_ARTICLE_ID = '6754a1c2e4b0a1b2c3d4e5f8';
++// P1-FIX-05: a nested child article that NO lesson references, and its own child.
++const WORKED_EXAMPLE_ARTICLE_ID = '6754a1c2e4b0a1b2c3d4e5f9';
++const PRACTICE_ARTICLE_ID = '6754a1c2e4b0a1b2c3d4e5fa';
+ 
+ const NOW = new Date('2026-12-29T12:00:00.000Z');
+ 
+@@ -181,6 +184,51 @@ const parentArticleRow = (overrides: any = {}) => ({
+   ...overrides,
+ });
+ 
++/**
++ * P1-FIX-05: the nested child no lesson references. In the sample course package
++ * `linear-equations-worked` appears ONLY as a `children` entry of `linear-equations`.
++ */
++const workedExampleArticleRow = (overrides: any = {}) => ({
++  _id: WORKED_EXAMPLE_ARTICLE_ID,
++  id: WORKED_EXAMPLE_ARTICLE_ID,
++  title: 'Worked Examples: Solving Linear Equations',
++  description: 'Step-by-step solutions.',
++  slug: 'linear-equations-worked',
++  content: '# Worked Examples\n\n3x + 5 = 17 gives x = 4.',
++  lng: 'en',
++  tags: ['algebra'],
++  categories: ['mathematics'],
++  localizedContent: [],
++  order: 3,
++  published: true,
++  parentContent: PARENT_ARTICLE_ID,
++  createdBy: 'user-9',
++  createdAt: new Date('2026-12-01T00:00:00.000Z'),
++  updatedAt: new Date('2026-12-02T00:00:00.000Z'),
++  ...overrides,
++});
++
++/** The child of the child: a second level, also referenced by no lesson. */
++const practiceArticleRow = (overrides: any = {}) => ({
++  _id: PRACTICE_ARTICLE_ID,
++  id: PRACTICE_ARTICLE_ID,
++  title: 'Extra Practice: Linear Equations',
++  description: 'Ten more problems.',
++  slug: 'linear-equations-extra-practice',
++  content: '# Extra Practice\n\nSolve 2x - 7 = 9.',
++  lng: 'en',
++  tags: ['algebra'],
++  categories: ['mathematics'],
++  localizedContent: [],
++  order: 4,
++  published: true,
++  parentContent: WORKED_EXAMPLE_ARTICLE_ID,
++  createdBy: 'user-9',
++  createdAt: new Date('2026-12-01T00:00:00.000Z'),
++  updatedAt: new Date('2026-12-02T00:00:00.000Z'),
++  ...overrides,
++});
++
+ const assignmentRow = (overrides: any = {}) => ({
+   id: 'assignment-1',
+   clientKey: 'booktutor',
+@@ -248,6 +296,10 @@ const defaultModules = (): any[] => [
+ ];
+ 
+ /** A recursive scan for any key that only a database row would carry. */
++/** Every package key in an articles[] tree, at any depth (B1 assertions). */
++const allArticleKeys = (articles: any[] = []): string[] =>
++  articles.flatMap((article) => [article.key, ...allArticleKeys(article.children || [])]);
++
+ const collectKeys = (value: any, keys: string[] = []): string[] => {
+   if (Array.isArray(value)) {
+     value.forEach((item) => collectKeys(item, keys));
+@@ -271,7 +323,7 @@ describe('ReactoryClassroomCoursePackageService.exportCourse (P1-10)', () => {
+   let courseRepo: any;
+   let enrollmentRepo: any;
+   let packageModel: any;
+-  let articleService: { getArticle: jest.Mock };
++  let articleService: { getArticle: jest.Mock; listArticles: jest.Mock };
+   let courseService: { getCourse: jest.Mock };
+   /** The REAL lesson service — the exporter must not depend on its access-filtered tree. */
+   let lessonService: ReactoryClassroomLessonService;
+@@ -385,6 +437,9 @@ describe('ReactoryClassroomCoursePackageService.exportCourse (P1-10)', () => {
+         if (id === PARENT_ARTICLE_ID) return parentArticleRow();
+         throw new Error(`Article ${id} not found`);
+       }),
++      // The KB's downward half: direct children of an article (P1-FIX-05). No children
++      // by default, so the suites that predate the downward walk are unaffected.
++      listArticles: jest.fn(async () => []),
+     };
+ 
+     courseService = { getCourse: jest.fn().mockResolvedValue(courseRow()) };
+@@ -1136,4 +1191,248 @@ describe('ReactoryClassroomCoursePackageService.exportCourse (P1-10)', () => {
+ 
+     await expect(service.exportCourse(COURSE_ID, { now: NOW })).rejects.toThrow(/no signed-in user/i);
+   });
++
++  // ---------------------------------------------------------------------------
++  // P1-FIX-05 — nested child articles that NO lesson references
++  //
++  // `articleKeyForLesson` walks `parentContent` UP from the article a lesson names,
++  // so it reaches a lesson's article and its ANCESTORS and never a descendant. The
++  // sample package is exactly that shape: lesson l1 names `linear-equations` and
++  // `linear-equations-worked` exists only as its child. Without the downward walk the
++  // export emitted `children: []` for the parent and dropped the child - 3 of 4
++  // articles - so the nesting could not survive an export -> import -> export trip.
++  // ---------------------------------------------------------------------------
++  describe('nested child articles no lesson references (P1-FIX-05)', () => {
++    /** The KB's downward half: parentContent id -> that article's direct children. */
++    const childrenByParent = (table: Record<string, any[]>) =>
++      jest.fn(async (filter: any) => table[`${filter?.parentContentId ?? ''}`] ?? []);
++
++    it('emits a child no lesson points at, under its parent children[]', async () => {
++      articleService.listArticles = childrenByParent({
++        [PARENT_ARTICLE_ID]: [workedExampleArticleRow()],
++      });
++
++      const document = await exportDocument();
++
++      // one root: the parent, exactly as before
++      expect(document.articles).toHaveLength(1);
++      const parent = document.articles[0];
++      expect(parent.key).toBe('linear-equations');
++
++      const keys = (parent.children || []).map((child) => child.key);
++      // the lesson-referenced child AND the one no lesson names
++      expect(keys).toContain('solving-linear-equations');
++      expect(keys).toContain('worked-examples-solving-linear-equations');
++
++      const workedExample = parent.children!.find(
++        (child) => child.key === 'worked-examples-solving-linear-equations',
++      )!;
++      expect(workedExample.title).toBe('Worked Examples: Solving Linear Equations');
++      expect(workedExample.content).toContain('3x + 5 = 17');
++      expect(workedExample.order).toBe(3);
++      expect(workedExample.publish).toBe(true);
++      expect(workedExample.children).toEqual([]);
++
++      // the lesson still binds to the article it named, and that article travels once
++      expect(document.modules[0].lessons[0].articleKey).toBe('solving-linear-equations');
++      const flattened = JSON.stringify(document.articles);
++      expect(flattened.split('worked-examples-solving-linear-equations').length - 1).toBeGreaterThan(0);
++      expect(articleService.listArticles).toHaveBeenCalledWith(
++        expect.objectContaining({ parentContentId: PARENT_ARTICLE_ID }),
++      );
++    });
++
++    it('walks down more than one level: an unreferenced grandchild travels too', async () => {
++      articleService.listArticles = childrenByParent({
++        [PARENT_ARTICLE_ID]: [workedExampleArticleRow()],
++        [WORKED_EXAMPLE_ARTICLE_ID]: [practiceArticleRow()],
++      });
++
++      const document = await exportDocument();
++
++      const parent = document.articles[0];
++      const workedExample = parent.children!.find(
++        (child) => child.key === 'worked-examples-solving-linear-equations',
++      )!;
++
++      expect(workedExample.children!.map((child) => child.key)).toEqual([
++        'extra-practice-linear-equations',
++      ]);
++      expect(workedExample.children![0].content).toContain('2x - 7 = 9');
++    });
++
++    it('does not attach a lesson-referenced child twice (it stays nested, once)', async () => {
++      articleService.listArticles = childrenByParent({
++        // ARTICLE_ID is the child the lesson-1 names and its parentContent is the parent
++        [PARENT_ARTICLE_ID]: [articleRow()],
++      });
++
++      const document = await exportDocument();
++
++      expect(document.articles).toHaveLength(1);
++      expect(document.articles[0].children!.map((child) => child.key)).toEqual([
++        'solving-linear-equations',
++      ]);
++    });
++
++    it('does not loop forever when parentContent forms a cycle', async () => {
++      // the lesson names ARTICLE_ID; ARTICLE_ID.parentContent = PARENT_ARTICLE_ID and
++      // PARENT_ARTICLE_ID.parentContent = ARTICLE_ID (broken data)
++      articleService.getArticle.mockImplementation(async (id: string) => {
++        if (id === ARTICLE_ID) return articleRow({ parentContent: PARENT_ARTICLE_ID });
++        if (id === PARENT_ARTICLE_ID) return parentArticleRow({ parentContent: ARTICLE_ID });
++        throw new Error(`Article ${id} not found`);
++      });
++      articleService.listArticles = childrenByParent({
++        [PARENT_ARTICLE_ID]: [articleRow()],
++        [ARTICLE_ID]: [parentArticleRow({ parentContent: ARTICLE_ID })],
++      });
++
++      const document = await exportDocument();
++
++      // one root, its child, and the walk stops there
++      expect(document.articles).toHaveLength(1);
++      expect(document.articles[0].children!.map((child) => child.key)).toEqual([
++        'solving-linear-equations',
++      ]);
++    });
++
++    it('keeps the ancestor-only output when the context offers no children lookup at all (defensive)', async () => {
++      // The real kb ArticleService always has listArticles; this only pins the guard so a
++      // stripped-down context cannot blow the export up.
++      delete (articleService as any).listArticles;
++
++      const document = await exportDocument();
++
++      expect(document.articles).toHaveLength(1);
++      expect(document.articles[0].key).toBe('linear-equations');
++      expect(document.articles[0].children!.map((child) => child.key)).toEqual([
++        'solving-linear-equations',
++      ]);
++    });
++
++    // -------------------------------------------------------------------------
++    // B1 (review round 3): the exporter must not TRUST the parentContent filter.
++    //
++    // `listArticles` has always existed and an older kb `buildQuery` IGNORES keys it
++    // does not know - it answers `{ contentType: 'article' }` with no knowledge-base or
++    // tenant restriction, i.e. a page of up to 200 articles from any KB. If the
++    // classroom branch ships before the kb branch, those rows must NOT become children.
++    // -------------------------------------------------------------------------
++    it('ignores rows that are not children of the article, even when the kb ignores the filter', async () => {
++      // The exact shape an un-updated kb ArticleService answers with: everything.
++      articleService.listArticles = jest.fn(async () => [
++        // a root article of this KB (parentContent: null)
++        parentArticleRow({ _id: 'foreign-root', id: 'foreign-root', title: 'Foreign Root', slug: 'foreign-root' }),
++        // an article of ANOTHER knowledge base, nested elsewhere
++        workedExampleArticleRow({
++          _id: 'other-kb-child',
++          id: 'other-kb-child',
++          title: 'Nested Elsewhere',
++          slug: 'nested-elsewhere',
++          parentContent: 'some-other-parent',
++        }),
++      ]);
++
++      const report = await service.exportCourseReport(COURSE_ID, { now: NOW });
++
++      // nothing foreign is attached anywhere in the tree
++      expect(allArticleKeys(report.document.articles)).not.toContain('foreign-root');
++      expect(allArticleKeys(report.document.articles)).not.toContain('nested-elsewhere');
++      expect(allArticleKeys(report.document.articles).sort()).toEqual([
++        'linear-equations',
++        'solving-linear-equations',
++      ]);
++      expect(report.document.articles[0].children!.map((child) => child.key)).toEqual([
++        'solving-linear-equations',
++      ]);
++
++      // and the degraded lookup is REPORTED, not silent
++      expect(report.warnings.map((issue) => issue.code)).toContain('article_children_filter_ignored');
++      const warning = report.warnings.find(
++        (issue) => issue.code === 'article_children_filter_ignored',
++      )!;
++      expect(warning.message).toContain(PARENT_ARTICLE_ID);
++      expect(report.validation.valid).toBe(true);
++    });
++
++    it('keeps ONLY the rows that really are children when the kb returns a mixed page', async () => {
++      // A half-updated kb: the filter is honoured for one parent and not the other; the
++      // row set mixes a real child with unrelated articles.
++      articleService.listArticles = jest.fn(async (filter: any) => {
++        if (filter?.parentContentId === PARENT_ARTICLE_ID) {
++          return [
++            workedExampleArticleRow(),
++            workedExampleArticleRow({
++              _id: 'stranger',
++              id: 'stranger',
++              title: 'Stranger',
++              slug: 'stranger',
++              parentContent: null,
++            }),
++          ];
++        }
++        return [];
++      });
++
++      const document = await exportDocument();
++
++      const parent = document.articles[0];
++      const keys = parent.children!.map((child) => child.key);
++
++      expect(keys).toContain('worked-examples-solving-linear-equations');
++      expect(keys).not.toContain('stranger');
++      expect(allArticleKeys(document.articles)).not.toContain('stranger');
++    });
++
++    it('warns and still exports when the children lookup throws (N2)', async () => {
++      articleService.listArticles = jest.fn(async () => {
++        throw new Error('kb.ArticleService listArticles timed out');
++      });
++
++      const report = await service.exportCourseReport(COURSE_ID, { now: NOW });
++
++      // the export still succeeded, with the lesson-referenced articles intact
++      expect(report.document.articles).toHaveLength(1);
++      expect(report.document.articles[0].key).toBe('linear-equations');
++      expect(report.document.articles[0].children!.map((child) => child.key)).toEqual([
++        'solving-linear-equations',
++      ]);
++      expect(report.document.modules[0].lessons[0].articleKey).toBe('solving-linear-equations');
++
++      const warning = report.warnings.find((issue) => issue.code === 'article_children_unreadable')!;
++      expect(warning).toBeTruthy();
++      expect(warning.message).toContain('timed out');
++      expect(warning.message).toContain(PARENT_ARTICLE_ID);
++    });
++
++    it('orders siblings by order, then by title, so repeat exports are stable (N2)', async () => {
++      // three children of the same parent: two share `order: 3` and must be ordered by
++      // title, the third has its own order
++      articleService.listArticles = jest.fn(async (filter: any) => {
++        if (filter?.parentContentId !== PARENT_ARTICLE_ID) return [];
++        return [
++          workedExampleArticleRow({ _id: 'child-zeta', id: 'child-zeta', order: 3, title: 'Worked Examples: Zeta' }),
++          workedExampleArticleRow({ _id: 'child-first', id: 'child-first', order: 1, title: 'Worked Examples: First' }),
++          workedExampleArticleRow({ _id: 'child-alpha', id: 'child-alpha', order: 3, title: 'Worked Examples: Alpha' }),
++        ];
++      });
++
++      const document = await exportDocument();
++      const titles = document.articles[0].children!.map((child) => child.title);
++
++      // order first: 1 (First), 2 (the lesson-referenced child), then the two order-3 rows
++      // with the tie broken by TITLE (Alpha before Zeta) - not by the KB's row order
++      expect(titles).toEqual([
++        'Worked Examples: First',
++        'Solving Linear Equations',
++        'Worked Examples: Alpha',
++        'Worked Examples: Zeta',
++      ]);
++
++      // a repeat export of the same KB produces the same order
++      const again = await exportDocument();
++      expect(again.articles[0].children!.map((child) => child.title)).toEqual(titles);
++    });
++  });
+ });
+-- 
+2.50.1 (Apple Git-155)
+

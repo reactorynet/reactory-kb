@@ -167,6 +167,13 @@ class ArticleService implements IArticleService {
       query.parent = filter.knowledgeBaseId;
     }
 
+    if (filter.parentContentId) {
+      // Direct children of an article. `parentContent` is declared on the KBContent
+      // schema and indexed, so the downward walk the classroom course-package
+      // exporter does to rebuild the nested `articles[]` tree is a cheap lookup.
+      query.parentContent = filter.parentContentId;
+    }
+
     if (filter.status) {
       query.status = Array.isArray(filter.status) ? { $in: filter.status } : filter.status;
     }
@@ -330,6 +337,9 @@ class ArticleService implements IArticleService {
       if (input.metadata) {
         article.set('metadata', input.metadata);
       }
+      // `null` clears the link (moves the article to the top level); `undefined` leaves it
+      // as it is. The classroom course-package importer sends null for a package node that
+      // has no parent, so a moved article cannot keep a stale hierarchy link.
       if (input.parentContent !== undefined) (article as any).parentContent = input.parentContent;
       if (input.order !== undefined) (article as any).order = input.order;
 
