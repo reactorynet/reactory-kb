@@ -5,6 +5,7 @@
  */
 
 import Reactory from '@reactorynet/reactory-core';
+import { mergeGraphResolver } from '@reactory/server-core/utils';
 import { roles } from '@reactory/server-core/authentication/decorators';
 import { resolver, property, query, mutation } from '@reactory/server-core/models/graphql/decorators/resolver';
 import { IKnowledgeBaseService } from '@reactory/server-modules/reactory-kb/services/KnowledgeBaseService';
@@ -796,4 +797,20 @@ class KBResolver {
   }
 }
 
-export default KBResolver;
+/**
+ * The module's resolver map.
+ *
+ * The server collects a module's `graphDefinitions.Resolvers` and merges it
+ * into the global resolver map with lodash `merge`, which only copies *own
+ * enumerable* properties. Exporting the class itself therefore contributed
+ * nothing: the `prototype.resolver` map that the @query / @mutation / @property
+ * decorators build is not an own property of the class, so every KB query and
+ * mutation fell through to the default resolver and returned null
+ * (`getArticle`), or errored on a non-nullable field (`listKnowledgeBases`,
+ * `getKBArticles`, `getKBStats`, `getKBCategories`).
+ *
+ * `mergeGraphResolver` harvests the decorated class (binding each resolver to
+ * one instance) and returns a plain resolver map, which is what every other
+ * module exports - see reactory-core and reactory-classroom.
+ */
+export default mergeGraphResolver([KBResolver]);
