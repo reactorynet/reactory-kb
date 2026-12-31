@@ -71,8 +71,14 @@ export interface IKBContent extends Reactory.Models.IReactoryContent {
   bookmarks?: ObjectId[] | string[]; // User bookmarks
   
   // Book/hierarchical content support
-  parent?: ObjectId | string; // Parent content (for nested structures)
-  children?: ObjectId[] | string[]; // Child content items
+  parent?: ObjectId | string; // Owning knowledge base (ArticleService writes kbId here) / parent content
+  /**
+   * Parent ARTICLE in a nested hierarchy. `parent` carries the owning KB for an
+   * article, so the ancestor link lives here. Declared on the KBContent schema:
+   * without it Mongoose strict mode drops the value (P1-FIX-05).
+   */
+  parentContent?: ObjectId | string;
+  children?: ObjectId[] | string[]; // Child content items (legacy - the exporter walks parentContent)
   order?: number; // Order within parent
 }
 
@@ -136,6 +142,12 @@ export interface IKBFilter {
  */
 export interface IArticleFilter {
   knowledgeBaseId?: string;
+  /**
+   * Direct children of a parent article: matches the `parentContent` field.
+   * This is the supported way to enumerate a nested article's descendants
+   * (the classroom course-package exporter walks them down).
+   */
+  parentContentId?: string;
   status?: KBArticleStatus | KBArticleStatus[];
   authorId?: string;
   tags?: string[];
@@ -214,7 +226,12 @@ export interface IUpdateArticleInput {
   status?: KBArticleStatus;
   localizedContent?: IKBLocalizedContentInput[];
   metadata?: Record<string, any>;
-  parentContent?: string;
+  /**
+   * The parent ARTICLE in a nested hierarchy. `null` CLEARS the link (moves the article
+   * to the top level) - the classroom course-package importer relies on it for a package
+   * article that no longer has a parent, and `undefined` leaves the link untouched.
+   */
+  parentContent?: string | null;
   order?: number;
 }
 
